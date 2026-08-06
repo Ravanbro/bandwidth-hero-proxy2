@@ -1,15 +1,17 @@
 {
-  "name": "aproxy15",
-  "version": "1.0.1",
-  "description": "Data compression service that converts images to low-res WebP or JPEG on the fly. Used in Bandwidth-Hero browser extension.",
-  "license": "MIT",
+  "name": "bandwidth-hero-proxy",
+  "version": "2.0.0",
+  "description": "Bandwidth Hero Proxy converted for Vercel Serverless Functions",
+  "main": "api/index.js",
+  "type": "module",
   "scripts": {
-    "start": "ntl dev",
-    "test": "jest"
+    "dev": "vercel dev",
+    "build": "echo 'Vercel handles build automatically'"
   },
   "dependencies": {
-    "jest": "^30.0.4",
-    "node-fetch": "^2.7.0",
     "sharp": "^0.33.5"
+  },
+  "engines": {
+    "node": ">=18.x"
   }
 }
