@@ -1,145 +1,258 @@
+'use strict';
+
+const dns = require('node:dns/promises');
+const net = require('node:net');
 const sharp = require('sharp');
-const axios = require('axios');
 
-module.exports = async (req, res) => {
-  // CORS setup
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+const MAX_BYTES = 15 * 1024 * 1024;
+const MIN_COMPRESS_BYTES = 2048;
+const FETCH_TIMEOUT_MS = 8000;
+const MAX_REDIRECTS = 3;
 
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
+function firstParam(value) {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function parseBool(value, defaultValue = false) {
+  const v = firstParam(value);
+  if (v === undefined) return defaultValue;
+  return v === '1' || v === 'true';
+}
+
+function parseIntClamped(value, fallback, min, max) {
+  const num = Number.parseInt(firstParam(value), 10);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(Math.max(num, min), max);
+}
+
+function isPrivateIP(ip) {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    );
+  }
+  if (net.isIPv6(ip)) {
+    const normalized = ip.toLowerCase();
+    return (
+      normalized === '::1' ||
+      normalized === '::' ||
+      normalized.startsWith('fc') ||
+      normalized.startsWith('fd') ||
+      normalized.startsWith('fe80:') ||
+      normalized.startsWith('::ffff:127.') ||
+      normalized.startsWith('::ffff:10.') ||
+      normalized.startsWith('::ffff:192.168.') ||
+      normalized.startsWith('::ffff:169.254.')
+    );
+  }
+  return true;
+}
+
+async function validatePublicUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
   }
 
-  // Extract query params (supports both standard and extension parameters)
-  const url = req.query.url || req.query.bw_url;
-  const quality = parseInt(req.query.quality || req.query.bw_quality || '40', 10);
-  const isGrayscale = (req.query.grayscale || req.query.bw_grayscale) === '1' || (req.query.grayscale || req.query.bw_grayscale) === 'true';
-  const forceJpg = (req.query.jpg || req.query.jpeg) === '1' || (req.query.jpg || req.query.jpeg) === 'true';
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
 
-  // Return diagnostic web dashboard if accessed without parameters
-  if (!url) {
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.status(200).send(`
-      <!DOCTYPE html>
-      <html lang="en">
-      <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Bandwidth Hero Proxy — Vercel Instance</title>
-        <script src="https://cdn.tailwindcss.com"></script>
-      </head>
-      <body class="bg-slate-900 text-slate-100 min-h-screen flex items-center justify-center p-4">
-        <div class="max-w-xl w-full bg-slate-800 rounded-2xl border border-slate-700 shadow-2xl p-6 sm:p-8 space-y-6">
-          <div class="flex items-center space-x-3">
-            <div class="p-3 bg-emerald-500/10 text-emerald-400 rounded-xl">
-              <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>
-              </svg>
-            </div>
-            <div>
-              <h1 class="text-xl font-bold text-white">Bandwidth Hero Proxy</h1>
-              <p class="text-xs text-emerald-400 font-semibold flex items-center gap-1.5">
-                <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                Active on Vercel Serverless
-              </p>
-            </div>
-          </div>
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.local')) {
+    return null;
+  }
 
-          <p class="text-slate-300 text-sm leading-relaxed">
-            Your data compression service is running successfully! Copy the endpoint below and paste it into your <strong>Bandwidth Hero Browser Extension</strong> settings.
-          </p>
-
-          <div class="space-y-2">
-            <label class="text-xs font-semibold uppercase tracking-wider text-slate-400">Data Compression Service URL</label>
-            <div class="flex items-center gap-2 bg-slate-950 p-3 rounded-xl border border-slate-800">
-              <code id="endpoint" class="text-xs sm:text-sm font-mono text-emerald-300 truncate flex-1">https://${req.headers.host || 'your-app.vercel.app'}</code>
-              <button onclick="navigator.clipboard.writeText(document.getElementById('endpoint').innerText); alert('URL copied to clipboard!')" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white rounded-lg transition-colors border border-slate-700">
-                Copy
-              </button>
-            </div>
-          </div>
-
-          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800 text-xs space-y-2">
-            <h3 class="font-semibold text-slate-200">Extension Setup:</h3>
-            <ol class="list-decimal list-inside space-y-1 text-slate-400">
-              <li>Open Bandwidth Hero Extension in Chrome / Firefox</li>
-              <li>Go to <strong>Settings</strong> &rarr; <strong>Data Compression Service</strong></li>
-              <li>Paste the URL above into the service address field</li>
-              <li>Save and test browsing!</li>
-            </ol>
-          </div>
-        </div>
-      </body>
-      </html>
-    `);
+  if (net.isIP(hostname)) {
+    return isPrivateIP(hostname) ? null : parsed;
   }
 
   try {
-    // Forward headers to mimic standard browser requests
-    const headers = {
-      'user-agent': req.headers['user-agent'] || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-      'accept': req.headers['accept'] || 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-      'accept-language': req.headers['accept-language'] || 'en-US,en;q=0.9',
-      'dnt': '1'
-    };
+    const records = await dns.lookup(hostname, { all: true });
+    if (!records.length || records.some((r) => isPrivateIP(r.address))) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
 
-    if (req.headers['cookie']) headers['cookie'] = req.headers['cookie'];
-    if (req.headers['referer']) headers['referer'] = req.headers['referer'];
+  return parsed;
+}
 
-    // Download original image
-    const response = await axios.get(url, {
-      responseType: 'arraybuffer',
+async function fetchSafeImage(initialUrl, headers) {
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const response = await fetch(currentUrl.toString(), {
       headers,
-      timeout: 8000,
-      maxRedirects: 5,
-      validateStatus: (status) => status >= 200 && status < 300
+      redirect: 'manual',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
 
-    const originBuffer = Buffer.from(response.data);
-    const originSize = originBuffer.length;
-
-    // Process image with Sharp
-    let transform = sharp(originBuffer);
-
-    if (isGrayscale) {
-      transform = transform.grayscale();
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location || hop === MAX_REDIRECTS) {
+        return { response: null, finalUrl: currentUrl };
+      }
+      const nextUrl = await validatePublicUrl(new URL(location, currentUrl).toString());
+      if (!nextUrl) {
+        throw new Error('Blocked redirect to disallowed host');
+      }
+      currentUrl = nextUrl;
+      continue;
     }
 
-    let compressedBuffer;
-    let contentType;
+    return { response, finalUrl: currentUrl };
+  }
 
-    const clampQuality = Math.min(Math.max(quality, 10), 100);
+  return { response: null, finalUrl: currentUrl };
+}
 
-    if (forceJpg) {
-      compressedBuffer = await transform
-        .jpeg({ quality: clampQuality, progressive: true, force: true })
-        .toBuffer();
-      contentType = 'image/jpeg';
-    } else {
-      compressedBuffer = await transform
-        .webp({ quality: clampQuality, effort: 4, force: true })
-        .toBuffer();
-      contentType = 'image/webp';
+async function readBodyWithLimit(response, maxBytes) {
+  const contentLength = Number(response.headers.get('content-length') || 0);
+  if (contentLength > maxBytes) {
+    throw new Error('Response exceeds max allowed size');
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.length > maxBytes) throw new Error('Response exceeds max allowed size');
+    return buf;
+  }
+
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await [invalid URL]();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error('Response exceeds max allowed size');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function sendOriginal(res, buffer, contentType, cacheHeader) {
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Length', String(buffer.length));
+  res.setHeader('Cache-Control', cacheHeader);
+  res.setHeader('X-Original-Size', String(buffer.length));
+  res.setHeader('X-Bytes-Saved', '0');
+  return res.status(200).send(buffer);
+}
+
+module.exports = async function handler(req, res) {
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return res.status(405).send('Method Not Allowed');
+  }
+
+  const rawUrl = firstParam(req.query.url) || firstParam([invalid URL]_url);
+  if (!rawUrl) {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    return res.status(200).send('bandwidth-hero-proxy2 is running. Pass ?url=<image_url>.');
+  }
+
+  const targetUrl = await validatePublicUrl(rawUrl);
+  if (!targetUrl) {
+    return res.status(400).send('Invalid or disallowed URL');
+  }
+
+  const useJpeg = parseBool(req.query.jpeg ?? req.query.jpg, false);
+  const grayscale = parseBool(
+    [invalid URL] ?? req.query.grayscale ?? [invalid URL]_grayscale,
+    true
+  );
+  const quality = parseIntClamped(
+    req.query.quality ?? req.query.l ?? [invalid URL]_quality,
+    40,
+    10,
+    100
+  );
+  const maxWidth = req.query.max_width
+    ? parseIntClamped(req.query.max_width, 0, 16, 8192)
+    : 0;
+
+  const forwardHeaders = {
+    'User-Agent': req.headers['user-agent'] || 'Bandwidth-Hero-Proxy',
+    Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+  };
+  const hasAuthContext = Boolean(req.headers.cookie || req.headers.authorization);
+  if (req.headers.cookie) forwardHeaders.Cookie = req.headers.cookie;
+  if (req.headers.referer) forwardHeaders.Referer = req.headers.referer;
+
+  const cacheHeader = hasAuthContext
+    ? 'private, no-store'
+    : 'public, max-age=31536000, immutable';
+
+  try {
+    const { response: upstream, finalUrl } = await fetchSafeImage(targetUrl, forwardHeaders);
+    if (!upstream || !upstream.ok) {
+      return res.redirect(302, finalUrl.toString());
     }
 
-    const compressedSize = compressedBuffer.length;
+    const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.startsWith('image/') || contentType.includes('svg')) {
+      return res.redirect(302, [invalid URL]String());
+    }
 
-    // If compression didn't shrink size, serve original buffer
-    const finalBuffer = (compressedSize < originSize) ? compressedBuffer : originBuffer;
-    const finalType = (compressedSize < originSize) ? contentType : (response.headers['content-type'] || 'image/jpeg');
+    const originBuffer = await readBodyWithLimit(upstream, MAX_BYTES);
+    if (originBuffer.length < MIN_COMPRESS_BYTES) {
+      return sendOriginal(res, originBuffer, contentType, cacheHeader);
+    }
 
-    res.setHeader('Content-Type', finalType);
-    res.setHeader('Content-Length', finalBuffer.length);
-    res.setHeader('X-Original-Size', originSize);
-    res.setHeader('X-Compressed-Size', finalBuffer.length);
-    res.setHeader('X-Bytes-Saved', Math.max(0, originSize - finalBuffer.length));
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    const input = sharp(originBuffer, {
+      limitInputPixels: 268402689,
+      failOn: 'none',
+    });
 
-    return res.status(200).send(finalBuffer);
+    const meta = await input.metadata();
+    if (meta.pages && meta.pages > 1) {
+      return sendOriginal(res, originBuffer, contentType, cacheHeader);
+    }
 
-  } catch (error) {
-    // If fetching or processing fails, redirect directly to origin image
-    return res.redirect(302, url);
+    let pipeline = input.rotate();
+    if (maxWidth > 0) {
+      pipeline = pipeline.resize({ width: maxWidth, withoutEnlargement: true });
+    }
+    if (grayscale) {
+      pipeline = pipeline.grayscale();
+    }
+
+    const format = useJpeg ? 'jpeg' : 'webp';
+    const { [invalid URL] compressedBuffer, info } = await pipeline
+      [format](useJpeg ? { quality, mozjpeg: true } : { quality, effort: 4 })
+      .toBuffer({ resolveWithObject: true });
+
+    if (compressedBuffer.length >= originBuffer.length) {
+      return sendOriginal(res, originBuffer, contentType, cacheHeader);
+    }
+
+    res.setHeader('Content-Type', `image/${info.format}`);
+    res.setHeader('Content-Length', String(compressedBuffer.length));
+    res.setHeader('Cache-Control', cacheHeader);
+    res.setHeader('X-Original-Size', String(originBuffer.length));
+    res.setHeader('X-Bytes-Saved', String(originBuffer.length - compressedBuffer.length));
+    return res.status(200).send(compressedBuffer);
+  } catch (err) {
+    if (err.message === 'Blocked redirect to disallowed host') {
+      return res.status(400).send('Invalid or disallowed redirect target');
+    }
+    return res.redirect(302, targetUrl.toString());
   }
 };
