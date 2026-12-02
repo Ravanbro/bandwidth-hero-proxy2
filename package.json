@@ -1,17 +1,16 @@
 {
   "name": "bandwidth-hero-proxy-vercel",
   "version": "2.0.0",
-  "description": "Bandwidth Hero proxy service optimized for Vercel Serverless Functions",
   "main": "api/index.js",
-  "scripts": {
-    "dev": "vercel dev",
-    "deploy": "vercel --prod"
-  },
-  "dependencies": {
-    "axios": "^1.6.8",
-    "sharp": "^0.33.3"
-  },
   "engines": {
     "node": ">=18.0.0"
+  },
+  "scripts": {
+    "dev": "vercel dev",
+    "deploy": "vercel --prod",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "sharp": "^0.33.3"
   }
 }
